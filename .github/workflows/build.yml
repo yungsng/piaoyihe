@@ -29,9 +29,7 @@ jobs:
   # ==========================================================================
   build-macos:
     name: "macOS 打包 (${{ matrix.arch }})"
-    # 双架构矩阵: Intel(x86_64) + Apple Silicon(arm64)
-    # 注意: macos-latest 已是 Apple Silicon(arm64)，在其上打出的包无法在 Intel Mac 上运行，
-    #       因此必须分别用 macos-15-intel(x86_64) 和 macos-15(arm64) 各打一份
+    # 仅构建 macOS Intel (x86_64) 版本
     runs-on: ${{ matrix.runner }}
     # 每次打包独立执行，避免缓存干扰
     strategy:
@@ -42,10 +40,6 @@ jobs:
             arch: x86_64
             runner: macos-15-intel
             suffix: x64
-          - python-version: "3.13"
-            arch: arm64
-            runner: macos-15
-            suffix: arm64
 
     steps:
       # 步骤1: 检出代码
@@ -313,11 +307,6 @@ jobs:
           name: 票易合-macOS-x64
           path: release-artifacts/
 
-      - name: 下载 macOS arm64 构建产物
-        uses: actions/download-artifact@v4
-        with:
-          name: 票易合-macOS-arm64
-          path: release-artifacts/
 
       - name: 下载 Windows 构建产物
         uses: actions/download-artifact@v4
