@@ -28,7 +28,7 @@ from ui.tokens import (
 
 # 版本清单的稳定下载地址：随 Release 一同发布，地址不随版本号变化
 VERSION_MANIFEST_URL = (
-    "https://github.com/absolutelyZero/piaoyihe/releases/latest/download/version.json"
+    "https://github.com/yungsng/piaoyihe/releases/latest/download/version.json"
 )
 
 # 项目固定的公众号二维码：不随版本更新，随应用打包分发

@@ -238,7 +238,7 @@ macOS 打包流程会自动执行低风险体积优化与门禁：
 2. 推送 `v*` 标签，CI 会自动构建安装包、生成 `version.json` 并上传到同一个 Release。
 3. CI 会校验清单版本号与标签一致，不一致时发布失败，避免用户收到指向不存在版本的更新提示。
 
-检查地址：`https://github.com/absolutelyZero/piaoyihe/releases/latest/download/version.json`
+检查地址：`https://github.com/yungsng/piaoyihe/releases/latest/download/version.json`
 
 客户端行为：应用启动后主界面立即显示，版本检查在后台异步进行 —— 发现新版本时状态栏右端的版本号会变成「存在新版本」，不弹出任何窗口；点击该文字才打开检查更新弹窗，弹窗里给出最新版本号、Release 地址与公众号二维码。无法访问 GitHub 的用户可扫码获取更新方式。
 
