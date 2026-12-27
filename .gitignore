@@ -32,7 +32,6 @@ ops/
 bis/
 .workbuddy/
 edge-prof/
-tests/
 .loomy-skill-*
 code/core/__pycache__/pdf_handler.cpython-314.pyc
 code/core/__pycache__/update_checker.cpython-314.pyc
@@ -63,3 +62,10 @@ __pycache__/
 # Local build artifacts
 build/
 dist/
+# OCR regression test: include only required test code and fixtures
+/tests/*
+!/tests/test_ocr_extraction.py
+!/tests/fixtures/
+/tests/fixtures/*
+!/tests/fixtures/ocr/
+!/tests/fixtures/ocr/*.png
