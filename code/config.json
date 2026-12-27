@@ -5,7 +5,7 @@
   "ignored_version": "0.1.5",
   "save_path": "",
   "sort_by": "list",
-  "output_path": "",
+  "output_path": "/tmp\\output.pdf",
   "rename_rule": "{金额}-{发票类型}-{开票日期}-{发票号码}-{买方名字}-{销方名字}",
   "layout_config": {
     "orientation": "landscape",
@@ -20,10 +20,14 @@
     },
     "show_crop_marks": false,
     "crop_mark_left": 2,
-    "crop_mark_right": 2
+    "crop_mark_right": 2,
+    "itinerary_mode": false
   },
   "preview_enabled": true,
   "duplicate_copy": false,
+  "ocr_enabled": true,
+  "ocr_precision": "standard",
+  "ocr_min_confidence": 0.3,
   "rename_rules": {
     "vat_invoice": "",
     "train_ticket": "{金额}-{发票类型}-{开票日期}-{发票号码}-{买方名字}-{销方名字}-{出发站}-{到达站}",

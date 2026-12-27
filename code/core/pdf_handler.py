@@ -10,7 +10,6 @@ import fitz  # PyMuPDF
 import os
 import time
 import tempfile
-import shutil
 from .invoice_extractors.factory import InvoiceExtractorFactory
 from .ofd_converter import OFD_EXTENSIONS, is_ofd_file, render_ofd_pages, OfdConversionError
 
@@ -34,6 +33,58 @@ def is_image_file(file_path):
     if not isinstance(file_path, str) or not file_path:
         return False
     return os.path.splitext(file_path)[1].lower() in IMAGE_EXTENSIONS
+
+
+# 单张发票旋转只接受这四个顺时针角度；其他值一律视为未旋转。
+ROTATION_ANGLES = (0, 90, 180, 270)
+
+
+def normalize_rotation(angle):
+    """
+    把任意旋转角度归一到 0 / 90 / 180 / 270（顺时针）
+
+    功能描述:
+        台账行、合并条目与菜单累加都调用这里，避免出现 360°、-90°
+        或非 90 倍数这类无效角度。非法值（None、字符串、小数）按 0 处理。
+
+    参数:
+        angle: 待归一化的角度
+
+    返回值:
+        int: 0、90、180 或 270
+    """
+    try:
+        value = int(angle)
+    except (TypeError, ValueError):
+        return 0
+    value %= 360
+    if value % 90 != 0:
+        return 0
+    return value
+
+
+def pdf_has_usable_text(pdf_path):
+    """
+    判断 PDF 是否存在可用的文字层（模块级纯函数）
+
+    功能描述:
+        供 ``PDFHandler`` 与 UI 台账加载共用：所有页面文字层去空白后
+        字符数达到阈值即视为有可用文字层，不进入 OCR 回退。
+
+    参数:
+        pdf_path: PDF 文件路径
+
+    返回值:
+        bool: 有可用文字层返回 True；打开失败或无文字层返回 False
+    """
+    try:
+        import re
+        from .ocr_service import MIN_USABLE_TEXT_CHARS
+        with fitz.open(pdf_path) as doc:
+            text = ''.join(page.get_text() for page in doc)
+        return len(re.sub(r'\s+', '', text)) >= MIN_USABLE_TEXT_CHARS
+    except Exception:
+        return False
 
 
 def is_supported_file(file_path):
@@ -80,7 +131,9 @@ class PDFHandler:
             避免一次性加载过多文件导致内存耗尽或打开文件失败。
 
         参数:
-            pdf_paths: PDF文件路径列表
+            pdf_paths: 待合并条目列表。每项可以是文件路径字符串，
+                       也可以是 {'path': 路径, 'rotation': 顺时针角度} 字典；
+                       纯路径等价于角度 0，行为与旧版完全一致
             output_path: 输出文件路径
             layout: 布局类型字符串或字典，如"横向 2x2"
             mode: 模式，可选值：'普通'、'图像'
@@ -90,7 +143,8 @@ class PDFHandler:
         返回值:
             bool: 合并是否成功
         """
-        if not pdf_paths:
+        render_items = self._normalize_render_items(pdf_paths)
+        if not render_items:
             return False
 
         temp_files = []
@@ -122,7 +176,7 @@ class PDFHandler:
             available_width = page_width - margin_left - margin_right
             available_height = page_height - margin_top - margin_bottom
 
-            total_files = len(pdf_paths)
+            total_files = len(render_items)
             expected_temp_count = (total_files + batch_size - 1) // batch_size
             total_steps = total_files + expected_temp_count
             processed_files = 0
@@ -137,7 +191,10 @@ class PDFHandler:
             # 第一阶段：分批次生成中间PDF
             # 每批单独创建一个临时PDF，避免单个 output_doc 过大导致内存或资源耗尽
             for start in range(0, total_files, batch_size):
-                batch = pdf_paths[start:start + batch_size]
+                batch = [
+                    (path, rotation)
+                    for path, rotation in render_items[start:start + batch_size]
+                ]
                 batch_doc = fitz.open()
 
                 try:
@@ -154,7 +211,8 @@ class PDFHandler:
                         page_height,
                         available_width,
                         available_height,
-                        on_file_processed
+                        on_file_processed,
+                        start_index=start
                     )
 
                     # 保存当前批次到临时文件
@@ -196,16 +254,46 @@ class PDFHandler:
                 except Exception:
                     pass
 
-    def _merge_files_into_doc(self, pdf_paths, output_doc, layout_config, mode,
+    @staticmethod
+    def _normalize_render_items(entries):
+        """
+        把合并入参统一成 (路径, 顺时针角度) 元组
+
+        功能描述:
+            保持纯路径调用的兼容性：字符串条目按 0° 处理；字典条目读取
+            path 与 rotation；不可解析、缺路径的条目直接跳过。
+
+        参数:
+            entries: 字符串或 {'path', 'rotation'} 字典组成的列表
+
+        返回值:
+            list[tuple[str, int]]: 规范化后的渲染条目
+        """
+        normalized = []
+        for entry in entries or []:
+            if isinstance(entry, dict):
+                path = entry.get('path')
+                rotation = normalize_rotation(entry.get('rotation', 0))
+            elif isinstance(entry, (str, os.PathLike)):
+                path = os.fspath(entry)
+                rotation = 0
+            else:
+                continue
+            if not path:
+                continue
+            normalized.append((path, rotation))
+        return normalized
+
+    def _merge_files_into_doc(self, render_items, output_doc, layout_config, mode,
                               margin_top, margin_bottom, margin_left, margin_right,
                               page_width, page_height,
                               available_width, available_height,
-                              file_processed_callback=None):
+                              file_processed_callback=None, start_index=0):
         """
         将一批PDF/图片文件按布局合并到指定的PDF文档中
 
         参数:
-            pdf_paths: 当前批次需要合并的PDF或图片文件路径列表
+            render_items: 当前批次的 (路径, 顺时针角度) 条目列表
             output_doc: 目标 fitz 文档对象
             layout_config: 布局配置字典
             mode: 合并模式，'普通' 或 '图像'
@@ -218,9 +306,12 @@ class PDFHandler:
             available_width: 可用区域宽度
             available_height: 可用区域高度
             file_processed_callback: 每处理完一个源文件后的回调函数
+            start_index: 当前批次首文件在整个文件列表中的全局序号，用于识别行程单
+                         （仅当 layout_config['itinerary_mode'] 为真时生效）
         """
         current_page = None
         page_count = 0
+        layout_rotate = normalize_rotation(layout_config.get('rotate', 0))
 
         def prepare_output_page():
             """按需创建新输出页（含分割线、裁切线），并在新页时重置页内计数"""
@@ -255,7 +346,16 @@ class PDFHandler:
                     page_height
                 )
 
-        for pdf_path in pdf_paths:
+        for file_index, (pdf_path, per_file_rotation) in enumerate(render_items):
+            # 勾选行程单模式时，仅整个文件列表的第一个文件取上半部分；其余按普通发票处理
+            is_itinerary = (
+                layout_config.get('itinerary_mode', False)
+                and (start_index + file_index == 0)
+            )
+
+            use_override = per_file_rotation != 0
+            rotation = per_file_rotation if use_override else layout_rotate
+
             # 图片 / OFD 文件：作为排版单元插入（OFD 先渲染为图片，每页一个单元）
             if is_image_file(pdf_path):
                 unit_images = [pdf_path]
@@ -284,12 +384,14 @@ class PDFHandler:
                     x = margin_left + col * cell_width
                     y = margin_top + row * cell_height
 
-                    # 检查是否需要旋转
-                    rotate = layout_config.get('rotate', 0)
+                    # 单张角度优先；未单独设置时沿用布局的全局 rotate
                     gap = 5  # 发票之间的间隙
 
-                    # 打开图片（含旋转处理）
-                    pix = self._open_image_pixmap(image_path, rotate)
+                    if use_override:
+                        pix = self._open_image_pixmap(image_path, 0)
+                        pix = self._rotate_pixmap_clockwise(pix, per_file_rotation)
+                    else:
+                        pix = self._open_image_pixmap(image_path, layout_rotate)
 
                     img_width = pix.width
                     img_height = pix.height
@@ -322,6 +424,16 @@ class PDFHandler:
 
             # 打开PDF文件
             with fitz.open(pdf_path) as doc:
+                # 单张旋转：先把注释（监制章）烘进页面内容，再按角度旋转整页，
+                # 避免为 90/180/270 各写一套注释坐标变换。
+                bake_failed = False
+                if use_override and hasattr(doc, 'bake'):
+                    try:
+                        doc.bake()
+                    except Exception as exc:
+                        bake_failed = True
+                        print(f"注释烘焙失败，回退栅格化渲染: {pdf_path} - {exc}")
+
                 for i in range(len(doc)):
                     # 检查是否需要创建新页
                     prepare_output_page()
@@ -338,17 +450,25 @@ class PDFHandler:
                     x = margin_left + col * cell_width
                     y = margin_top + row * cell_height
 
-                    # 检查是否需要旋转
-                    rotate = layout_config.get('rotate', 0)
-
                     # 获取源页面
                     src_page = doc[i]
+
                     # 计算缩放比例（留出小间隙）
                     gap = 5  # 发票之间的间隙
                     src_rect = src_page.rect
+                    # 行程单只保留原始PDF页面上半部分
+                    if is_itinerary:
+                        mid_y = (src_rect.y0 + src_rect.y1) / 2
+                        src_rect = fitz.Rect(
+                            src_rect.x0,
+                            src_rect.y0,
+                            src_rect.x1,
+                            mid_y
+                        )
+                    swapped = rotation in (90, 270)
 
-                    # 如果需要旋转90度，交换宽高进行缩放计算
-                    if rotate == 90:
+                    # 90/270 需要交换宽高进行缩放计算，180 保持原宽高
+                    if swapped:
                         scale_x = (cell_width - gap) / src_rect.height
                         scale_y = (cell_height - gap) / src_rect.width
                     else:
@@ -359,7 +479,7 @@ class PDFHandler:
                     scale = min(scale_x, scale_y)
 
                     # 计算居中偏移
-                    if rotate == 90:
+                    if swapped:
                         scaled_width = src_rect.height * scale
                         scaled_height = src_rect.width * scale
                     else:
@@ -377,42 +497,36 @@ class PDFHandler:
                         y + offset_y + scaled_height
                     )
 
+                    # 单张旋转：普通模式保留矢量（bake 过的注释随页面一起转），
+                    # 图像模式或 bake 不可用时整页栅格化后顺时针旋转。
+                    if use_override:
+                        if mode == '图像' or bake_failed:
+                            pix = doc[i].get_pixmap(dpi=150,clip=src_rect)
+                            pix = self._rotate_pixmap_clockwise(pix, per_file_rotation)
+                            current_page.insert_image(target_rect, pixmap=pix)
+                        else:
+                            # PyMuPDF 的 rotate 以逆时针为正，这里换算成顺时针
+                            current_page.show_pdf_page(
+                                target_rect,
+                                doc,
+                                i,
+                                rotate=(360 - rotation) % 360,
+                                clip=src_rect
+                            )
+                        page_count += 1
+                        continue
+
                     # 显示页面到目标矩形
                     if mode == '图像':
                         # 图像模式：先转换为图片再插入
                         src_page = doc[i]
                         # 渲染页面为图片（高分辨率）
-                        pix = src_page.get_pixmap(dpi=150)
+                        pix = src_page.get_pixmap(dpi=150, clip=src_rect)
 
-                        # 如果需要旋转90度，创建旋转后的图片
-                        if rotate == 90:
-                            # 使用Pixmap的旋转方法（创建新的旋转后的pixmap）
-                            from PIL import Image
-                            import io
+                        # 按统一的顺时针规则旋转图片，支持 0/90/180/270 度
+                        pix = self._rotate_pixmap_clockwise(pix, rotation)
 
-                            # 将pixmap转换为PIL Image
-                            img_data = pix.tobytes("png")
-                            pil_img = Image.open(io.BytesIO(img_data))
-                            # 旋转90度（逆时针）
-                            pil_img = pil_img.rotate(90, expand=True)
-                            # 转换回bytes
-                            img_buffer = io.BytesIO()
-                            pil_img.save(img_buffer, format='PNG')
-                            img_buffer.seek(0)
-                            # 创建新的pixmap
-                            pix = fitz.Pixmap(img_buffer)
-
-                        img_width = pix.width
-                        img_height = pix.height
-
-                        scale_x = (cell_width - gap) / img_width
-                        scale_y = (cell_height - gap) / img_height
-                        scale = min(scale_x, scale_y)
-
-                        final_width = img_width * scale
-                        final_height = img_height * scale
-
-                        # 插入图像
+                        # 插入已经按裁剪区域计算好尺寸的图像
                         current_page.insert_image(target_rect, pixmap=pix)
 
                     else:
@@ -421,7 +535,8 @@ class PDFHandler:
                             target_rect,
                             doc,
                             i,
-                            rotate=rotate
+                            rotate=(360 - rotation) % 360,
+                            clip=src_rect
                         )
 
                         # 额外复制注释对象（包括监制章）
@@ -436,45 +551,87 @@ class PDFHandler:
                                 if annot.type[0] != 13:  # 13对应Stamp类型
                                     print(f"  跳过非Stamp类型注释")
                                     continue
+                                # 计算监制章与当前裁剪区域的交集
+                                annot_clip = annot.rect & src_rect
+                                # 如果监制章完全位于裁剪区域之外，则跳过
+                                if annot_clip.is_empty:
+                                    print(f"  监制章完全位于裁剪区域之外，跳过")
+                                    continue
+
 
                                 # 方案B：将注释渲染为图片插入（最可靠）
                                 # 直接渲染注释区域为图片
-                                pix = src_page.get_pixmap(dpi=450, clip=annot.rect)
+                                pix = src_page.get_pixmap(dpi=450, clip=annot_clip)
 
-                                # 处理90度旋转
-                                if rotate == 90:
-                                    # 先旋转图片
+                                # 根据旋转角度旋转监制章图片
+                                if rotation != 0:
                                     from PIL import Image
                                     import io
-                                    # 将pixmap转为PIL Image
+
+                                    # 将 pixmap 转换为 PIL Image
                                     img_data = pix.tobytes("png")
                                     pil_img = Image.open(io.BytesIO(img_data))
-                                    # 旋转90度（逆时针）
-                                    pil_img = pil_img.rotate(90, expand=True)
-                                    # 转回bytes
+
+                                    # PIL 正角度表示逆时针旋转
+                                    pil_img = pil_img.rotate(-rotation, expand=True)
+
+                                    # 转回 PyMuPDF Pixmap
                                     img_buffer = io.BytesIO()
                                     pil_img.save(img_buffer, format='PNG')
                                     img_buffer.seek(0)
-                                    # 创建新的pixmap
                                     pix = fitz.Pixmap(img_buffer)
 
-                                    # 计算旋转后的坐标（逆时针旋转90度）
-                                    # 原始坐标：(x0,y0) -> (y0, src_rect.width - x1)
-                                    new_x0 = x + offset_x + (annot.rect.y0) * scale
-                                    new_y0 = y + offset_y + (src_rect.width - annot.rect.x1) * scale
-                                    new_x1 = x + offset_x + (annot.rect.y1) * scale
-                                    new_y1 = y + offset_y + (src_rect.width - annot.rect.x0) * scale
-                                    new_rect = fitz.Rect(new_x0, new_y0, new_x1, new_y1)
+                                # 计算监制章相对于裁剪区域左上角的坐标
+                                # 不能直接使用 annot.rect 的原始页面坐标
+                                rel_x0 = annot_clip.x0 - src_rect.x0
+                                rel_y0 = annot_clip.y0 - src_rect.y0
+                                rel_x1 = annot_clip.x1 - src_rect.x0
+                                rel_y1 = annot_clip.y1 - src_rect.y0
+
+                                src_width = src_rect.width
+                                src_height = src_rect.height
+
+                                # 根据顺时针旋转角度计算监制章的新边界
+                                if rotation == 90:
+                                    new_rel_x0 = src_height - rel_y1
+                                    new_rel_y0 = rel_x0
+                                    new_rel_x1 = src_height - rel_y0
+                                    new_rel_y1 = rel_x1
+
+                                elif rotation == 180:
+                                    new_rel_x0 = src_width - rel_x1
+                                    new_rel_y0 = src_height - rel_y1
+                                    new_rel_x1 = src_width - rel_x0
+                                    new_rel_y1 = src_height - rel_y0
+
+                                elif rotation == 270:
+                                    new_rel_x0 = rel_y0
+                                    new_rel_y0 = src_width - rel_x1
+                                    new_rel_x1 = rel_y1
+                                    new_rel_y1 = src_width - rel_x0
+
                                 else:
-                                    # 调整注释位置以匹配缩放
-                                    new_x0 = x + offset_x + annot.rect.x0 * scale
-                                    new_y0 = y + offset_y + annot.rect.y0 * scale
-                                    new_x1 = x + offset_x + annot.rect.x1 * scale
-                                    new_y1 = y + offset_y + annot.rect.y1 * scale
-                                    new_rect = fitz.Rect(new_x0, new_y0, new_x1, new_y1)
+                                    new_rel_x0 = rel_x0
+                                    new_rel_y0 = rel_y0
+                                    new_rel_x1 = rel_x1
+                                    new_rel_y1 = rel_y1
+
+                                # 将旋转后的相对坐标转换为输出页面坐标
+                                new_x0 = x + offset_x + new_rel_x0 * scale
+                                new_y0 = y + offset_y + new_rel_y0 * scale
+                                new_x1 = x + offset_x + new_rel_x1 * scale
+                                new_y1 = y + offset_y + new_rel_y1 * scale
+
+                                new_rect = fitz.Rect(
+                                    new_x0,
+                                    new_y0,
+                                    new_x1,
+                                    new_y1
+                                )
 
                                 print(f"  调整后位置: {new_rect}")
-                                # 插入渲染后的图片
+
+                                # 插入渲染后的监制章图片
                                 current_page.insert_image(new_rect, pixmap=pix)
                                 print(f"  成功将注释渲染为图片插入")
 
@@ -486,17 +643,45 @@ class PDFHandler:
             if file_processed_callback:
                 file_processed_callback()
 
-    def _open_image_pixmap(self, image_path, rotate=0):
+    def _rotate_pixmap_clockwise(self, pix, angle):
         """
-        打开图片文件为 PyMuPDF Pixmap，并按需旋转90度
+        将 Pixmap 按顺时针角度旋转（90/180/270）
 
         功能描述:
-            打开图片文件生成 pixmap；rotate 为 90 时先旋转图片再返回。
-            当 fitz.Pixmap 无法解析图片时，回退使用 PIL 转换后再生成 pixmap。
+            PIL 的 ``rotate`` 正值为逆时针，这里统一取负角度实现顺时针，
+            与 fitz ``show_pdf_page(rotate=...)`` 及 Qt 预览方向保持一致。
+
+        参数:
+            pix: 待旋转的 fitz.Pixmap
+            angle: 顺时针角度
+
+        返回值:
+            fitz.Pixmap: 旋转后的 pixmap；角度为 0 或失败时返回原对象
+        """
+        angle = normalize_rotation(angle)
+        if angle == 0 or pix is None:
+            return pix
+        try:
+            from PIL import Image
+            import io
+
+            img = Image.open(io.BytesIO(pix.tobytes("png")))
+            img = img.rotate(-angle, expand=True)
+            buffer = io.BytesIO()
+            img.save(buffer, format='PNG')
+            buffer.seek(0)
+            return fitz.Pixmap(buffer)
+        except Exception as exc:
+            print(f"图片旋转失败，保留原方向: {exc}")
+            return pix
+
+    def _open_image_pixmap(self, image_path, rotate=0):
+        """
+        打开图片文件为 PyMuPDF Pixmap，并按顺时针角度旋转。
 
         参数:
             image_path: 图片文件路径
-            rotate: 旋转角度，目前仅支持 0 或 90
+            rotate: 顺时针旋转角度，支持 0/90/180/270
 
         返回值:
             fitz.Pixmap: 图片对应的 pixmap 对象
@@ -507,26 +692,16 @@ class PDFHandler:
             print(f"fitz 打开图片失败，回退PIL: {image_path} - {str(e)}")
             from PIL import Image
             import io
+
             with Image.open(image_path) as pil_img:
                 img_buffer = io.BytesIO()
                 pil_img.convert('RGB').save(img_buffer, format='PNG')
                 img_buffer.seek(0)
+
             pix = fitz.Pixmap(img_buffer)
 
-        # 旋转90度（逆时针，与现有图像模式一致）
-        if rotate == 90:
-            from PIL import Image
-            import io
-
-            img_data = pix.tobytes("png")
-            pil_img = Image.open(io.BytesIO(img_data))
-            pil_img = pil_img.rotate(90, expand=True)
-            img_buffer = io.BytesIO()
-            pil_img.save(img_buffer, format='PNG')
-            img_buffer.seek(0)
-            pix = fitz.Pixmap(img_buffer)
-
-        return pix
+        # 统一使用顺时针旋转函数
+        return self._rotate_pixmap_clockwise(pix, rotate)
 
     def _draw_dividers(self, page, layout_config, margin_top, margin_left, available_width, available_height):
         """
@@ -942,33 +1117,91 @@ class PDFHandler:
 
         return 0.0
 
+    def _pdf_has_usable_text(self, pdf_path):
+        """
+        判断 PDF 是否存在可用的文字层
+
+        功能描述:
+            用于「文字层优先、OCR 回退」判定：仅当所有页面文字层去空白后
+            字符数低于阈值（扫描件/纯图片 PDF）时才允许进入 OCR 回退。
+
+        参数:
+            pdf_path: PDF 文件路径
+
+        返回值:
+            bool: 有可用文字层返回 True，否则返回 False
+        """
+        return pdf_has_usable_text(pdf_path)
+
+    def _extract_by_ocr(self, file_path):
+        """
+        OCR 回退提取入口（仅图片或无文字层 PDF 调用）
+
+        功能描述:
+            检查 OCR 开关与运行时可用性，调用本地 OCR 服务识别并解析字段。
+            任何异常都只记录日志并返回 None，不影响文件参与合并打印。
+
+        参数:
+            file_path: 图片或 PDF 文件路径
+
+        返回值:
+            dict or None: OCR 字段字典（含 _source='ocr' 等标记），失败返回 None
+        """
+        try:
+            from .ocr_service import is_ocr_enabled, get_ocr_service
+            if not is_ocr_enabled():
+                return None
+            service = get_ocr_service()
+            if not service.available():
+                return None
+            return service.extract_invoice_fields(file_path)
+        except Exception as e:
+            print(f"OCR 提取发票信息失败: {str(e)}")
+            return None
+
     def extract_all_invoice_info(self, pdf_path):
         """
         一次性提取所有发票信息
 
-        通过工厂模式获取合适的提取器，调用其extract_all方法
+        功能描述:
+            文字层优先：PDF 优先走既有票种 extractor（OFD 维持现状）；
+            仅图片文件、或文字层为空/无可用文字层的扫描件 PDF，才在 OCR
+            启用且可用时回退到本地 OCR 识别。
 
-        Args:
-            pdf_path: PDF文件路径
+        参数:
+            pdf_path: 文件路径（PDF / 图片 / OFD）
 
-        Returns:
-            dict or None: 包含所有字段信息的字典，无法识别则返回None
+        返回值:
+            dict or None: 包含所有字段信息的字典，无法识别则返回 None
                 - amount: 金额
                 - invoice_date: 开票日期
                 - invoice_type: 发票类型
                 - product_type: 商品类型
                 - buyer_name: 购买方名称
                 - seller_name: 销售方名称
+                - OCR 结果额外包含 _source='ocr'、_confidence、_needs_review
         """
         try:
+            # 图片文件：仅 OCR 启用且可用时回退识别，否则保持既有行为
+            if is_image_file(pdf_path):
+                return self._extract_by_ocr(pdf_path)
+
+            # OFD 维持现状（由 OFD 提取路径处理）
+            if is_ofd_file(pdf_path):
+                return None
+
             extractor = InvoiceExtractorFactory.get_extractor(pdf_path)
 
             if extractor:
                 with extractor:
                     return extractor.extract_all()
-            else:
-                # 无法识别该文件类型（可能是图片）
+
+            # 无匹配提取器：有可用文字层说明不是扫描件，不回退 OCR
+            if pdf_path.lower().endswith('.pdf') and self._pdf_has_usable_text(pdf_path):
                 return None
+
+            # 无文字层 PDF（扫描件）→ OCR 回退
+            return self._extract_by_ocr(pdf_path)
         except Exception as e:
             print(f"提取发票信息失败: {str(e)}")
             return None

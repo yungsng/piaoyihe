@@ -499,6 +499,22 @@ def create_mode_order_card(window) -> QFrame:
     row.addWidget(window.order_combo, 1)
     window.order_combo.currentIndexChanged.connect(window._on_config_changed)
 
+    # 首张行程单：勾选时仅取第一张 PDF 的上半部分，避免行程单被整体缩小
+    row = _param_row(card, "首张处理")
+    itinerary_row = QFrame()
+    itinerary_row.setObjectName("itineraryRow")
+    itinerary_box = QHBoxLayout(itinerary_row)
+    itinerary_box.setContentsMargins(10, 0, 10, 0)
+    itinerary_box.setSpacing(6)
+    window.itinerary_checkbox = QCheckBox("首张为行程单（仅取上半部分）")
+    window.itinerary_checkbox.setToolTip(
+        "勾选：首张 PDF 按行程单处理，仅取上半部分，避免字体缩小；不勾选：按普通发票完整合并"
+    )
+    itinerary_box.addWidget(window.itinerary_checkbox)
+    itinerary_box.addStretch(1)
+    row.addWidget(itinerary_row, 1)
+    window.itinerary_checkbox.stateChanged.connect(window._on_config_changed)
+
     return card
 
 
@@ -540,8 +556,8 @@ def create_settings_column(window) -> QWidget:
 
     window.mode_order_card = window._create_mode_order_widget()
     window.mode_order_card.setObjectName("modeOrderCard")
-    # 处理模式 / 打印顺序 共 2 行，每行 38px
-    window.mode_order_card.setFixedHeight(76)
+    # 处理模式 / 打印顺序 / 首张处理 共 3 行，每行 38px
+    window.mode_order_card.setFixedHeight(114)
     sbox.addWidget(window.mode_order_card)
 
     # 输出选项胶囊（设计稿位于参数卡底部）：一式两份 / 合并后打开 / 合并后打印
@@ -583,10 +599,10 @@ def create_settings_column(window) -> QWidget:
     ):
         _sync_pill_style(pill)
 
-    # 设计稿实测：胶囊行底（753）到卡片下描边（785）留 32px 收尾留白
-    sbox.addSpacing(28)
+    # 新增「首张处理」行后收尾留白相应收紧，保证参数卡不挤压预览卡
+    sbox.addSpacing(16)
 
-    box.addWidget(window.settings_card, 342)
+    box.addWidget(window.settings_card, 385)
     return column
 
 
@@ -626,13 +642,6 @@ def create_output_bar(window) -> QFrame:
     window.select_path_btn.clicked.connect(window._on_select_path)
     box.addWidget(window.select_path_btn)
 
-    # 打印入口在参数卡的「合并后打印」勾选，输出条不再单独放打印按钮
-    window.print_btn = secondary_button("打印")
-    window.print_btn.setToolTip("生成临时合并文件并调用系统打印")
-    window.print_btn.clicked.connect(window._on_print)
-    window.print_btn.setVisible(False)
-    box.addWidget(window.print_btn)
-
     # 回执与进度条同列堆叠，垂直居中对齐主按钮
     inline = QWidget()
     inline_box = QVBoxLayout(inline)
@@ -662,6 +671,14 @@ def create_output_bar(window) -> QFrame:
     window.merge_btn.setFixedSize(152, 40)
     window.merge_btn.clicked.connect(window._on_merge_all)
     box.addWidget(window.merge_btn)
+
+    # 打印按钮与「合并 PDF」同为主按钮样式，位于其右侧；有文件且空闲即可用，
+    # 不要求先填写输出路径（按当前排版准备临时 PDF 并弹出应用内打印对话框）。
+    window.print_btn = primary_button("打印")
+    window.print_btn.setToolTip("按当前排版准备并直接打印，无需先生成输出文件")
+    window.print_btn.setFixedSize(152, 40)
+    window.print_btn.clicked.connect(window._on_print)
+    box.addWidget(window.print_btn)
 
     return bar
 
@@ -706,6 +723,9 @@ def create_status_bar(window) -> QFrame:
         version = window._get_version()
     except Exception:
         version = ""
+    # 缓存版本号：后台检查发现新版本后，文案要能复原回「票易合 {版本}」，
+    # 复原时不应再读一次 version.json（可能已被替换或读到不一致的值）。
+    window._app_version = version
     window.version_label = QLabel(f"票易合 {version}")
     window.version_label.setObjectName("versionLabel")
     window.version_label.setFont(numeric_font(FONT_SIZE["caption"]))

@@ -23,9 +23,11 @@ from ui.file_list import FileListPanel
 from ui.rename_dialog import RenameDialog
 from ui.merge_worker import MergeWorker
 from ui.file_load_worker import FileLoadWorker
+from ui.print_flow import PrintController
 from core.pdf_handler import PDFHandler, is_supported_file
+from core.app_paths import config_path
 from core.invoice_service import InvoiceService, migrate_rename_rules
-from core.update_checker import UpdateChecker, open_update_dialog, show_update_dialog
+from core.update_checker import open_update_dialog, check_updates_on_start
 from ui.theme import AppTheme
 from ui.tokens import build_stylesheet, clear_inline_styles, apply_numeric_text_fonts, _res_dir
 from ui.shell import (
@@ -35,7 +37,7 @@ from ui.shell import (
 )
 
 
-CONFIG_FILE = os.path.join(os.path.dirname(__file__), '../config.json')
+CONFIG_FILE = config_path()
 VERSION_FILE = os.path.join(os.path.dirname(__file__), '../version.json')
 
 # ============================================================================
@@ -92,13 +94,24 @@ class MainWindow(QMainWindow):
         self.preview_timer = None  # 用于延迟更新预览的定时器
         self.worker = None  # 后台合并工作线程
         self.file_load_worker = None  # 后台文件加载工作线程
+        # 列宽是否被用户调整过：旧配置没有 column_widths 键时不主动写回，
+        # 只有拖动或「恢复默认列宽」之后才落盘，避免无意义地改动用户配置。
+        self._column_widths_dirty = False
+        # 应用内打印控制器：负责「后台准备临时 PDF → 系统打印对话框 → 输出 → 清理」。
+        self._print_controller = PrintController(self, pdf_handler=self.pdf_handler)
+        self._print_controller.prepare_progress.connect(self._on_print_prepare_progress)
+        self._print_controller.prepare_finished.connect(self._on_print_prepare_finished)
+        self._print_controller.printing_progress.connect(self._on_print_progress)
+        self._print_controller.print_finished.connect(self._on_print_finished)
+        self._print_controller.state_changed.connect(self._set_busy_for_print)
 
         self._init_ui()
         self._init_drag_drop()
         self._load_config()
         self._update_stats()
         self._update_button_states()
-        self._check_update_status()
+        # 启动检查不在这里做：构造函数里同步发请求会挡住窗口显示，
+        # 改由 main.py 在主窗口显示后调用 start_background_update_check()。
         
         # 确保窗口状态正常（解决PyInstaller打包后窗口最小化问题）
         self.setWindowState(Qt.WindowState.WindowActive)
@@ -126,6 +139,11 @@ class MainWindow(QMainWindow):
 
         self._setup_stylesheet()
         build_shell(self)
+        # 台账面板在 build_shell 里创建，列宽回调也只能在这里连接；
+        # 面板自身不读写 config.json，读写都收在 MainWindow。
+        self.file_list.column_widths_changed.connect(self._on_column_widths_changed)
+        # 单张发票旋转后不写配置，只需按预览去抖刷新右侧预览。
+        self.file_list.rotation_changed.connect(self._on_rotation_changed)
         # 台账面板在 build_shell 里才创建，创建后必须再同步一次主题，
         # 否则首帧会残留 FileListPanel 自行探测到的系统主题色。
         self._sync_list_theme()
@@ -556,9 +574,26 @@ class MainWindow(QMainWindow):
             'margins': margins,
             'show_crop_marks': self.crop_mark_checkbox.isChecked(),
             'crop_mark_left': self.crop_mark_left_spinbox.value(),
-            'crop_mark_right': self.crop_mark_right_spinbox.value()
+            'crop_mark_right': self.crop_mark_right_spinbox.value(),
+            'itinerary_mode': self.itinerary_checkbox.isChecked()
         }
     
+    def _collect_render_snapshot(self):
+        """收集当前界面的渲染快照，供预览、合并与打印共用。
+
+        返回 ``(entries, layout, mode)``：``entries`` 为按当前打印顺序排好的
+        渲染条目（含单张旋转角度，勾选「一式两份」时每个条目复制成两份独立
+        字典）；``layout`` 为当前排版配置；``mode`` 为处理模式文本
+        （「普通」/「图像」）。
+        """
+        layout_config = self._get_current_layout()
+        mode = self.mode_combo.currentText()
+        sort_by = self._get_current_sort_by()
+        entries = self.file_list.get_render_items(sort_by)
+        if hasattr(self, 'duplicate_copy_checkbox') and self.duplicate_copy_checkbox.isChecked():
+            entries = [dict(item) for item in entries for _ in range(2)]
+        return entries, layout_config, mode
+
     def _get_margin_config(self):
         """
         获取当前页边距配置
@@ -728,6 +763,21 @@ class MainWindow(QMainWindow):
         
         # 刷新预览
         self._update_preview()
+
+    def _on_rotation_changed(self):
+        """
+        单张发票旋转后的预览刷新
+
+        功能描述:
+            旋转只影响渲染方向，不写入配置文件；沿用预览去抖定时器，
+            连续点击旋转时只重建一次右侧预览，不触发 _save_config。
+        """
+        if self.preview_timer:
+            self.preview_timer.stop()
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setSingleShot(True)
+        self.preview_timer.timeout.connect(self._update_preview)
+        self.preview_timer.start(300)
     
     def _update_preview(self):
         """
@@ -867,20 +917,8 @@ class MainWindow(QMainWindow):
         temp_path = None
         
         try:
-            # 获取当前配置
-            layout_config = self._get_current_layout()
-            mode = self.mode_combo.currentText()
-            sort_by = self._get_current_sort_by()
-            
-            # 根据排序方式获取文件列表（全部文件）
-            if sort_by == 'list':
-                files_to_preview = files
-            else:
-                files_to_preview = self.file_list.get_sorted_files(sort_by)
-            
-            # 如果勾选了一式两份，将每个文件复制一份
-            if hasattr(self, 'duplicate_copy_checkbox') and self.duplicate_copy_checkbox.isChecked():
-                files_to_preview = [f for f in files_to_preview for _ in range(2)]
+            # 统一快照：渲染条目（含单张旋转、排序、一式两份）+ 布局 + 模式
+            files_to_preview, layout_config, mode = self._collect_render_snapshot()
             
             # 预览只需生成第一页，限制参与合并的文件数量以提升性能
             # 第一页最多只需要 rows * cols 个源页面
@@ -893,7 +931,7 @@ class MainWindow(QMainWindow):
             os.close(temp_fd)
             
             # 调用PDFHandler合并PDF（使用与实际合并相同的参数）
-            mode_str = "图像" if mode == 1 else "普通"
+            mode_str = mode if mode in ("普通", "图像") else "普通"
             batch_size = pages_per_sheet * 10
             result = self.pdf_handler.merge_pdfs(
                 files_to_preview,
@@ -1065,6 +1103,7 @@ class MainWindow(QMainWindow):
         )
         self.file_load_worker.progress.connect(self._on_file_load_progress)
         self.file_load_worker.file_loaded.connect(self._on_file_loaded)
+        self.file_load_worker.file_ocr_updated.connect(self._on_file_ocr_updated)
         self.file_load_worker.finished.connect(self._on_file_load_finished)
         self.file_load_worker.error.connect(self._on_file_load_error)
         self.file_load_worker.start()
@@ -1088,6 +1127,20 @@ class MainWindow(QMainWindow):
             file_info: 文件信息字典
         """
         self.file_list.add_file_info(file_info)
+
+    def _on_file_ocr_updated(self, file_info):
+        """
+        单个文件 OCR 回填完成后的回调
+
+        功能描述:
+            后台 OCR 完成后原地更新台账行字段与状态标记，并刷新统计与预览；
+            不重建表格、不改变行序与当前选中行。
+
+        参数:
+            file_info: OCR 回填数据字典（至少含 path）
+        """
+        if self.file_list.update_file_info(file_info):
+            self._update_stats()
 
     def _on_file_load_finished(self, success, message):
         """
@@ -1169,26 +1222,22 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "警告", "合并任务正在进行中，请稍候")
             return
 
+        # 打印任务进行中时不允许合并
+        if self._print_controller.busy:
+            QMessageBox.warning(self, "警告", "任务正在进行中，请稍候")
+            return
+
         # 文件加载进行中时不允许合并
         if self.file_load_worker is not None and self.file_load_worker.isRunning():
             QMessageBox.warning(self, "警告", "文件加载正在进行中，请稍候再合并")
             return
 
-        # 获取排序方式
-        sort_by = self._get_current_sort_by()
-
-        # 根据排序方式获取文件列表
-        if sort_by == 'list':
-            sorted_files = files
-        else:
-            sorted_files = self.file_list.get_sorted_files(sort_by)
-
-        # 如果勾选了一式两份，将每个文件复制一份
-        if hasattr(self, 'duplicate_copy_checkbox') and self.duplicate_copy_checkbox.isChecked():
-            sorted_files = [f for f in sorted_files for _ in range(2)]
+        # 统一快照：渲染条目（含单张旋转、排序、一式两份）+ 布局 + 模式
+        sorted_files, layout_config, mode = self._collect_render_snapshot()
 
         # 进入合并状态：禁用按钮、显示进度条
         self.merge_btn.setEnabled(False)
+        self.print_btn.setEnabled(False)
         self.merge_btn.setText("合并中...")
         self._show_progress("文件合并中")
 
@@ -1228,19 +1277,30 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         self.merge_btn.setEnabled(True)
         self.merge_btn.setText("合并 PDF")
-        self._show_feedback(
-            "合并完成　·　可打印或打开输出文件" if success else "合并未完成，请检查提示信息",
-            "success" if success else "warning",
-        )
+        self.worker = None
 
         if success:
-            QMessageBox.information(self, "成功", message)
-            if self.print_checkbox.isChecked():
-                self._on_print()
+            self._show_feedback(f"合并完成　·　{message}", "success")
+            # 「合并后打开」只打开输出文件；「合并后打印」用刚生成的输出文件
+            # 直接进入应用内打印（不二次合并）。两者独立，可同时勾选。
+            open_after = self.print_checkbox.isChecked()
+            print_after = (
+                hasattr(self, 'print_after_checkbox')
+                and self.print_after_checkbox.isChecked()
+            )
+            if open_after:
+                self._on_open_output()
+            if print_after:
+                output_path = self.path_edit.text().strip()
+                if output_path and os.path.exists(output_path):
+                    self._on_print(source='merged')
+                else:
+                    self._show_feedback("合并完成　·　未找到输出文件，无法打印", "warning")
         else:
+            self._show_feedback("合并未完成，请检查提示信息", "warning")
             QMessageBox.warning(self, "警告", message)
 
-        self.worker = None
+        self._update_button_states()
 
     def _on_merge_error(self, error_message):
         """
@@ -1297,51 +1357,91 @@ class MainWindow(QMainWindow):
             self.path_edit.setText(file_path)
             self._save_config()
     
-    def _on_print(self):
+    def _on_print(self, source='ledger'):
         """
-        打印功能
-        
+        应用内打印入口
+
         功能描述:
-            打开系统打印对话框打印当前预览的PDF
+            台账来源（点击输出条「打印」）：按当前台账快照与排版在后台合并
+            打印用临时 PDF，完成后弹出应用内系统打印对话框，确认后直接出纸，
+            不要求先填写输出路径，也不打开外部程序。
+            合并来源（source='merged'，「合并后打印」）：直接用刚生成的输出
+            文件进入打印对话框，不二次合并、不删除输出文件。
         """
+        if self.worker is not None and self.worker.isRunning():
+            QMessageBox.warning(self, "警告", "任务正在进行中，请稍候")
+            return
+        if self._print_controller.busy:
+            QMessageBox.warning(self, "警告", "任务正在进行中，请稍候")
+            return
+        if self.file_load_worker is not None and self.file_load_worker.isRunning():
+            QMessageBox.warning(self, "警告", "文件加载正在进行中，请稍候")
+            return
+
+        if source == 'merged':
+            output_path = self.path_edit.text().strip()
+            if not output_path or not os.path.exists(output_path):
+                QMessageBox.warning(self, "警告", "尚未生成输出文件，请先点击「合并 PDF」")
+                return
+            self._print_controller.start_from_file(output_path, self._get_current_layout())
+            return
+
         files = self.file_list.get_all_files()
         if not files:
             QMessageBox.warning(self, "警告", "请先添加PDF文件")
             return
-        
-        try:
-            # 创建临时合并文件用于打印
-            with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as tmp:
-                tmp_path = tmp.name
-            
-            layout_config = self._get_current_layout()
-            sort_by = self._get_current_sort_by()
-            
-            # 根据排序方式获取文件列表
-            if sort_by == 'list':
-                sorted_files = files
-            else:
-                sorted_files = self.file_list.get_sorted_files(sort_by)
-            
-            # 如果勾选了一式两份，将每个文件复制一份
-            if hasattr(self, 'duplicate_copy_checkbox') and self.duplicate_copy_checkbox.isChecked():
-                sorted_files = [f for f in sorted_files for _ in range(2)]
-            
-            invoices_per_page = layout_config['rows'] * layout_config['cols']
-            self.pdf_handler.merge_pdfs(
-                sorted_files,
-                tmp_path,
-                layout=layout_config,
-                mode="普通",
-                batch_size=invoices_per_page * 10
-            )
-            
-            # 使用系统默认程序打开打印对话框
-            QDesktopServices.openUrl(QUrl.fromLocalFile(tmp_path))
-            
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"打印失败: {str(e)}")
-    
+        entries, layout_config, mode = self._collect_render_snapshot()
+        self._print_controller.start_from_snapshot(entries, layout_config, mode)
+
+    def _on_print_prepare_progress(self, current, total):
+        """后台准备打印内容时更新进度条与回执。"""
+        if total > 0:
+            self.progress_bar.setVisible(True)
+            self.progress_bar.setValue(int(current * 100 / total))
+            self._show_feedback(f"正在准备打印内容…　·　{current}/{total}", "info")
+
+    def _on_print_prepare_finished(self, success, message):
+        """临时打印内容准备结束（成功时随即进入打印对话框）。"""
+        if not success:
+            self._show_feedback(f"打印准备失败　·　{message}", "danger")
+
+    def _on_print_progress(self, current, total):
+        """逐页输出到打印机时更新进度条与回执。"""
+        if total > 0:
+            self.progress_bar.setVisible(True)
+            self.progress_bar.setValue(int(current * 100 / total))
+            self._show_feedback(f"正在打印　·　{current}/{total} 页", "info")
+
+    def _on_print_finished(self, success, message):
+        """一次打印任务结束（完成 / 取消 / 失败）后的统一回执。"""
+        self.progress_bar.setVisible(False)
+        if success:
+            state = "success"
+        elif str(message).startswith("已取消"):
+            state = "info"
+        else:
+            state = "danger"
+        self._show_feedback(message, state)
+        self._set_busy_for_print(False)
+        self._update_button_states()
+
+    def _set_busy_for_print(self, busy):
+        """打印任务进行中禁用合并 / 打印入口，结束后恢复。"""
+        busy = bool(busy)
+        if hasattr(self, 'merge_btn'):
+            if busy:
+                self.merge_btn.setEnabled(False)
+            if hasattr(self, 'print_btn'):
+                if busy:
+                    self.print_btn.setEnabled(False)
+            for name in ('print_checkbox', 'print_after_checkbox'):
+                widget = getattr(self, name, None)
+                if widget is not None:
+                    widget.setEnabled(not busy)
+        if not busy:
+            if hasattr(self, 'progress_bar'):
+                self.progress_bar.setVisible(False)
+            self._update_button_states()
     def _on_move_up(self):
         """
         上移选中的文件
@@ -1643,7 +1743,15 @@ class MainWindow(QMainWindow):
         self.del_all_btn.setEnabled(has_files)
         self.move_up_btn.setEnabled(has_selection)
         self.move_down_btn.setEnabled(has_selection)
-        self.merge_btn.setEnabled(has_files)
+        busy = bool(getattr(self, '_print_controller', None) is not None and self._print_controller.busy)
+        merge_running = self.worker is not None and self.worker.isRunning()
+        if hasattr(self, 'print_btn'):
+            self.print_btn.setEnabled(has_files and not busy and not merge_running)
+            self.print_btn.setToolTip(
+                "按当前排版准备并直接打印，无需先生成输出文件"
+                if has_files else "请先添加发票文件后再打印"
+            )
+        self.merge_btn.setEnabled(has_files and not busy and not merge_running)
         self.merge_btn.setToolTip(
             "按当前布局合并全部发票并保存"
             if has_files else "请先添加发票文件后再合并"
@@ -1663,6 +1771,11 @@ class MainWindow(QMainWindow):
             if os.path.exists(CONFIG_FILE):
                 with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
                     config = json.load(f)
+
+                # 加载台账列宽。放在最前面：后面 _on_margin_changed 会触发一次
+                # _save_config，若此时列宽还没应用，保存会把默认宽度写回去，
+                # 覆盖掉用户上次的调整。缺失或损坏时面板静默回落默认值。
+                self.file_list.apply_column_widths(config.get('column_widths'))
 
                 # 加载布局设置 - 新版配置
                 layout_config = config.get('layout_config')
@@ -1702,6 +1815,9 @@ class MainWindow(QMainWindow):
                     self.crop_mark_left_spinbox.setValue(crop_mark_left)
                     crop_mark_right = layout_config.get('crop_mark_right', 0)
                     self.crop_mark_right_spinbox.setValue(crop_mark_right)
+
+                    # 加载首张行程单设置
+                    self.itinerary_checkbox.setChecked(layout_config.get('itinerary_mode', False))
                 else:
                     # 兼容旧版配置
                     layout = config.get('layout', '横向2x2')
@@ -1736,6 +1852,7 @@ class MainWindow(QMainWindow):
                     self.margin_bottom_spinbox.setValue(self.default_margins['bottom'])
                     self.margin_left_spinbox.setValue(self.default_margins['left'])
                     self.margin_right_spinbox.setValue(self.default_margins['right'])
+                    self.itinerary_checkbox.setChecked(False)
 
                 # 加载模式设置
                 mode = config.get('mode', '普通')
@@ -1817,6 +1934,11 @@ class MainWindow(QMainWindow):
             if hasattr(self, 'preview_checkbox'):
                 config['preview_enabled'] = self.preview_checkbox.isChecked()
 
+            # 保存台账列宽：以面板当前实际宽度为准，保证与界面所见一致。
+            # 用户没调整过就不写，旧配置里缺这个键时保持缺失。
+            if self._column_widths_dirty:
+                config['column_widths'] = self.file_list.current_column_widths()
+
             # 确保配置目录存在
             config_dir = os.path.dirname(CONFIG_FILE)
             if config_dir and not os.path.exists(config_dir):
@@ -1829,13 +1951,28 @@ class MainWindow(QMainWindow):
         except Exception as e:
             print(f"保存配置失败: {e}")
     
+    def _on_column_widths_changed(self, widths):
+        """
+        列宽调整后写盘
+
+        功能描述:
+            面板在拖动结束、静默 300ms 后回调一次；这里直接复用增量写配置的
+            ``_save_config()``，不会覆盖 ignored_version 等他人维护的键。
+
+        参数:
+            widths: 九列当前宽度（由面板保证已规范化）
+        """
+        self._column_widths_dirty = True
+        self._save_config()
+
     def _check_update_status(self, force_check=False):
         """
         检查更新状态
-        
+
         功能描述:
-            检查是否有新版本可用
-        
+            手动检查时先弹出弹窗再异步填充；自动检查改为纯后台执行，
+            结果只体现在状态栏版本号的文案上，任何情况下都不开窗。
+
         参数:
             force_check (bool): 是否强制检查，默认为False
         """
@@ -1843,22 +1980,95 @@ class MainWindow(QMainWindow):
             # 手动检查：先固定弹出弹窗，再在后台线程拉取最新版本，
             # 进行中与失败都在弹窗第二行呈现，不再额外弹消息框。
             try:
-                self._update_dialog = open_update_dialog(self, VERSION_FILE, CONFIG_FILE)
+                dialog = open_update_dialog(self, VERSION_FILE, CONFIG_FILE)
+                self._update_dialog = dialog
+                # 弹窗关闭后（可能刚忽略过某版本）刷新状态栏文案
+                finished = getattr(dialog, "finished", None)
+                if finished is not None:
+                    finished.connect(self._on_update_dialog_closed)
             except Exception as e:
                 print(f"检查更新失败: {e}")
             return
 
+        self.start_background_update_check()
+
+    def start_background_update_check(self):
+        """
+        在后台执行一次启动检查
+
+        功能描述:
+            主窗口显示后再调用；检查在线程里跑，结果只回填状态栏文案，
+            无更新、请求失败、响应异常都静默，不弹任何窗口。
+        """
         try:
-            # 自动检查：先取后弹，失败静默，只有确实存在新版本才弹窗
-            checker = UpdateChecker(
-                local_version_file=VERSION_FILE,
-                config_file=CONFIG_FILE
+            self._startup_check_worker = check_updates_on_start(
+                self, VERSION_FILE, CONFIG_FILE, on_update=self._on_startup_check_done
             )
-            update_info = checker.check_for_updates()
-            if update_info:
-                show_update_dialog(self, update_info, CONFIG_FILE, VERSION_FILE)
         except Exception as e:
-            print(f"检查更新失败: {e}")
+            print(f"启动检查更新失败: {e}")
+
+    def _on_startup_check_done(self, update_info):
+        """
+        启动检查回调
+
+        功能描述:
+            只在确实存在更高版本时把状态栏文案切为「存在新版本」；
+            无更新或失败时保持原文案不动。
+        """
+        if update_info:
+            self._set_version_hint(True)
+
+    def _set_version_hint(self, has_update):
+        """
+        切换状态栏版本号位置的文案
+
+        功能描述:
+            存在新版本时显示「存在新版本」，否则恢复「票易合 {版本号}」。
+            两态共用同一个 versionLabel 控件与样式，不新增控件、不改状态栏几何。
+
+        参数:
+            has_update (bool): 是否存在新版本
+        """
+        label = getattr(self, "version_label", None)
+        if label is None:
+            return
+        has_update = bool(has_update)
+        if getattr(self, "_has_new_version", None) == has_update:
+            return
+        self._has_new_version = has_update
+        if has_update:
+            label.setText("存在新版本")
+            label.setToolTip("发现新版本，点击查看最新版本与下载地址")
+        else:
+            version = getattr(self, "_app_version", "") or ""
+            label.setText(f"票易合 {version}")
+            label.setToolTip("点击检查更新")
+
+    def _on_update_dialog_closed(self, *_args):
+        """
+        手动检查弹窗关闭后刷新状态栏文案
+
+        功能描述:
+            用户在弹窗里点了「忽略此版本」时，忽略版本已写入配置；
+            若该版本不低于远程版本，状态栏文案复原为「票易合 {版本号}」。
+        """
+        if not getattr(self, "_has_new_version", False):
+            return
+        try:
+            from core.update_checker import read_local_version
+            current = read_local_version(VERSION_FILE)
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                ignored = json.load(f).get("ignored_version")
+        except Exception:
+            return
+        if not ignored:
+            return
+        try:
+            parts = lambda v: [int(x) for x in str(v).split(".")]
+            if parts(ignored) >= parts(current):
+                self._set_version_hint(False)
+        except Exception:
+            return
     
     def eventFilter(self, obj, event):
         """
@@ -1945,6 +2155,12 @@ class MainWindow(QMainWindow):
         参数:
             event: 关闭事件对象
         """
+        controller = getattr(self, '_print_controller', None)
+        if controller is not None:
+            try:
+                controller.cleanup()
+            except Exception:
+                pass
         self._save_config()
         event.accept()
 
@@ -2029,7 +2245,9 @@ class FeedbackDialog(QDialog):
 </li>
 <li><b>排序方式</b>：支持按列表顺序、开票日期、开票金额排序</li>
 <li><b>一式两份</b>：勾选后每张发票会合并两份到输出文件中</li>
-<li><b>合并后打印</b>：勾选后合并完成自动打开文件</li>
+<li><b>合并后打开</b>：勾选后合并完成用系统默认程序打开输出文件（只打开，不打印）</li>
+<li><b>合并后打印</b>：勾选后合并完成直接弹出打印对话框；无需先生成输出文件，点击输出条「打印」即可</li>
+<li><b>打印与打开</b>：两者互不替代，可同时勾选</li>
 </ul>
 
 <h3>使用技巧</h3>

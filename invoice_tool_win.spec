@@ -18,6 +18,34 @@ except Exception:
     ofd2pdf_datas = []
     ofd2pdf_hiddenimports = []
 
+# 本地 OCR 运行时（可选）：rapidocr-onnxruntime 及其内置 ONNX 模型
+try:
+    import rapidocr_onnxruntime  # noqa: F401
+    ocr_datas = collect_data_files('rapidocr_onnxruntime', include_py_files=True)
+    ocr_hiddenimports = [
+        'rapidocr_onnxruntime',
+        'rapidocr_onnxruntime.rapid_ocr_api',
+        'rapidocr_onnxruntime.utils',
+        'onnxruntime',
+        'cv2',
+        'numpy',
+        'shapely',
+        'pyclipper',
+        'yaml',
+        'six',
+    ]
+except Exception:
+    ocr_datas = []
+    ocr_hiddenimports = []
+
+# 自定义 OCR 模型目录（可选）：code\res\ocr_models 下存在 onnx 模型时随包收集
+_ocr_model_dir = os.path.join(os.getcwd(), 'code', 'res', 'ocr_models')
+if os.path.isdir(_ocr_model_dir):
+    for _name in sorted(os.listdir(_ocr_model_dir)):
+        _path = os.path.join(_ocr_model_dir, _name)
+        if os.path.isfile(_path):
+            ocr_datas.append((_path, os.path.join('res', 'ocr_models')))
+
 block_cipher = None
 
 # 分析项目依赖
@@ -25,7 +53,7 @@ a = Analysis(
     ['code\\main.py'],
     # pathex 由 scripts/patch_spec.py 在打包前写入当前仓库的绝对路径
     # （ui/core 是 code/ 下的顶层包，缺少 code 目录会打出 No module named 'ui'）
-    pathex=[],
+    pathex=[r'C:\Users\dell\Desktop\piaoyihe-0.3.0', r'C:\Users\dell\Desktop\piaoyihe-0.3.0\code'],
     binaries=[],
     datas=[
         ('code\\res\\logo3.png', 'res'),
@@ -40,7 +68,9 @@ a = Analysis(
         # 赞赏作者收款码整目录打包
         ('code\\res\\qrcode', 'res\\qrcode'),
         ('code\\version.json', 'code'),
+        ('code\\config.json', 'code'),
         *ofd2pdf_datas,
+        *ocr_datas,
     ],
     # 隐藏导入：包含实际使用的模块及其依赖
     hiddenimports=[
@@ -56,6 +86,7 @@ a = Analysis(
         'PySide6.QtGui',           # Qt GUI模块
         'PySide6.QtWidgets',       # Qt控件模块
         'PySide6.QtNetwork',       # Qt网络模块（用于更新检查）
+        'PySide6.QtPrintSupport',   # 应用内系统打印对话框与打印机输出
 
         # MCP Server 相关模块（显式列出，避免 collect_submodules 静默失败）
         'mcp',
@@ -82,9 +113,15 @@ a = Analysis(
         'core.invoice_extractors.toll_invoice',
         'core.invoice_service',
         'core.ofd_converter',
+        'core.ocr_service',
+        'core.ocr_field_parser',
+        'core.app_paths',
 
         # OFD 渲染依赖（ofd2pdf 及其内置 ofd-cli），仅平台可用时打包
         *ofd2pdf_hiddenimports,
+
+        # 本地 OCR 运行时（可选），仅安装时打包
+        *ocr_hiddenimports,
 
         # GUI 界面模块（namespace 包无法被自动收集，必须显式列出）
         'ui',
@@ -92,6 +129,7 @@ a = Analysis(
         'ui.file_list',
         'ui.rename_dialog',
         'ui.merge_worker',
+        'ui.print_flow',
         'ui.file_load_worker',
         'ui.theme',
 
@@ -131,7 +169,7 @@ a = Analysis(
         'mysql',
 
         # 科学计算（未使用）
-        'numpy',
+        # numpy 为 OCR 运行时依赖，不能排除
         'scipy',
         'pandas',
         'sklearn',

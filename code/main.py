@@ -40,6 +40,15 @@ except ModuleNotFoundError:
     DEFAULT_CORS_ORIGINS = _DEFAULT_CORS_ORIGINS
 
 
+def _emit(text):
+    """CLI 输出：Windows 的 console=False 打包产物可能没有 stdout，忽略输出即可。"""
+    try:
+        if sys.stdout is not None:
+            print(text)
+    except Exception:
+        pass
+
+
 def _parse_args(argv=None):
     """
     解析命令行参数
@@ -67,6 +76,14 @@ def _parse_args(argv=None):
         "--verify-imports",
         action="store_true",
         dest="verify_imports",
+        help=argparse.SUPPRESS
+    )
+    parser.add_argument(
+        "--ocr-smoke",
+        nargs="?",
+        const="",
+        default=None,
+        dest="ocr_smoke",
         help=argparse.SUPPRESS
     )
     parser.add_argument(
@@ -155,8 +172,42 @@ def _run_gui_mode(
     from PySide6.QtWidgets import QApplication
     from PySide6.QtCore import Qt, QTimer
     from ui.main_frame import MainWindow
-    from core.update_checker import check_updates_on_start
     from ui.tokens import apply_application_style
+
+    def _install_qt_translations(application):
+        """安装 Qt 内置中文翻译，保证标准对话框（打印/文件选择等）为中文。"""
+        try:
+            from PySide6.QtCore import QLibraryInfo, QTranslator
+        except Exception:
+            return None
+        candidates = []
+        try:
+            candidates.append(QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))
+        except Exception:
+            pass
+        meipass = getattr(sys, '_MEIPASS', None)
+        if meipass:
+            candidates.extend([
+                os.path.join(meipass, 'PySide6', 'Qt', 'translations'),
+                os.path.join(meipass, 'Resources', 'PySide6', 'Qt', 'translations'),
+            ])
+        translator = QTranslator(application)
+        loaded_any = False
+        for directory in candidates:
+            if not directory or not os.path.isdir(directory):
+                continue
+            loaded = False
+            for name in ('qtbase_zh_CN', 'qt_zh_CN'):
+                if translator.load(name, directory):
+                    loaded = True
+                    loaded_any = True
+            if loaded:
+                break
+        if loaded_any:
+            application.installTranslator(translator)
+            application._qt_translator = translator
+            return translator
+        return None
 
     # 启用高DPI支持
     if hasattr(Qt, 'AA_EnableHighDpiScaling'):
@@ -166,6 +217,9 @@ def _run_gui_mode(
 
     # 创建应用程序实例
     app = QApplication(sys.argv)
+
+    # 安装 Qt 中文翻译（打印/文件选择等标准对话框本地化）
+    _install_qt_translations(app)
 
     # 注入全局 QSS 与中文字体栈（唯一来源：ui/tokens.py）
     apply_application_style(app)
@@ -191,12 +245,10 @@ def _run_gui_mode(
         server_thread.start()
         app.aboutToQuit.connect(shutdown_event.set)
 
-    # 延迟检查更新，确保主窗口完全显示后再弹出更新提示
+    # 延迟触发后台检查更新：主窗口已完整显示后再发起，检查在子线程里跑，
+    # 发现新版本只把状态栏版本号改成「存在新版本」，不弹任何窗口。
     def delayed_check_update():
-        local_version_file = os.path.join(os.path.dirname(__file__), 'version.json')
-        config_file = os.path.join(os.path.dirname(__file__), 'config.json')
-        # 版本清单地址由 core.update_checker.VERSION_MANIFEST_URL 统一提供
-        check_updates_on_start(window, local_version_file, config_file)
+        window.start_background_update_check()
 
     # 延迟500毫秒后检查更新，确保主窗口已完全显示
     QTimer.singleShot(500, delayed_check_update)
@@ -271,6 +323,27 @@ def main(argv=None):
         import starlette
         import httpx
         print("mcp deps ok")
+        return 0
+
+    if args.ocr_smoke is not None:
+        # 打包验证专用：用打包产物内的 OCR 运行时与模型识别一张样例。
+        # 注意：Windows 的 console=False 产物中 sys.stdout 可能为 None，使用安全输出。
+        sample = args.ocr_smoke
+        if not sample:
+            _emit("用法: --ocr-smoke <图片或PDF路径>")
+            return 2
+        from core.ocr_service import OCRService
+        service = OCRService.get_instance()
+        info = service.extract_invoice_fields(sample)
+        if not info:
+            _emit("ocr smoke failed")
+            return 1
+        import json
+        _emit(json.dumps({
+            k: info.get(k) for k in
+            ('amount', 'tax_amount', 'invoice_date', 'invoice_code',
+             'invoice_type_key', '_source', '_needs_review')
+        }, ensure_ascii=False))
         return 0
 
     if args.mcp_server:

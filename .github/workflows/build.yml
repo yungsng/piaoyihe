@@ -56,7 +56,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pyinstaller
+          pip install pyinstaller pytest
+
+      # 步骤3b: 运行 OCR 字段解析与回退测试
+      - name: 运行 OCR 测试
+        run: |
+          cd tests
+          python -m pytest test_ocr_extraction.py -q
 
       # 步骤4: 修正 spec 文件中的硬编码路径（适配 CI 运行环境）
       - name: 修正 spec 文件路径
@@ -75,6 +81,25 @@ jobs:
             echo "架构校验失败: 期望 ${{ matrix.arch }}, 实际 $ARCH"
             exit 1
           fi
+
+      # 步骤5a: 低风险裁剪打包产物（裁剪未使用 Qt、校验 MuPDF 软链、strip 动态库并重签 .app）
+      # 设置 PRUNE_BUNDLE_DISABLED=1 可跳过裁剪并回滚到旧产物
+      - name: 裁剪打包产物
+        run: |
+          python scripts/prune_bundle.py \
+            --target "dist/票易合" \
+            --target "dist/票易合.app" \
+            --report "dist/prune-report.json"
+
+      # 步骤5b: 校验 OCR 模型已收集并执行打包产物冒烟识别
+      - name: 校验 OCR 打包
+        run: |
+          APP="dist/票易合.app/Contents/MacOS/票易合"
+          find "dist/票易合.app" -name "ch_PP-OCRv3_det_infer.onnx" | grep -q . || {
+            echo "打包产物缺少 OCR 模型文件"; exit 1; }
+          find "dist/票易合.app" -name "ch_PP-OCRv3_rec_infer.onnx" | grep -q . || {
+            echo "打包产物缺少 OCR 识别模型"; exit 1; }
+          "$APP" --ocr-smoke tests/fixtures/ocr/vat_common.png
 
       # 步骤6: 读取版本号，创建 DMG 和 ZIP
       - name: 创建 DMG 和 ZIP 安装包
@@ -121,6 +146,17 @@ jobs:
           # 将产物路径输出到环境变量，供后续步骤使用
           echo "VERSION=${VERSION}" >> $GITHUB_ENV
 
+      # 步骤6b: 体积门禁（onedir 文件字节 ≤ 330 MiB、zip ≤ 155 MiB；软链不重复计数）
+      - name: 体积门禁
+        run: |
+          python scripts/check_bundle_size.py \
+            --onedir "dist/票易合" \
+            --max-onedir-mib 330 \
+            --app "dist/票易合.app" \
+            --zip "dist/票易合_macos_${VERSION}_${{ matrix.suffix }}.zip" \
+            --max-zip-mib 155 \
+            --report "dist/size-gate-report.json"
+
       # 步骤7: 上传构建产物到 GitHub Actions Artifacts
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
@@ -129,6 +165,16 @@ jobs:
           path: |
             dist/票易合_macos_*.zip
           if-no-files-found: error
+
+      # 步骤7b: 上传裁剪与体积报告（独立 artifact，不进入 Release 资产）
+      - name: 上传裁剪与体积报告
+        uses: actions/upload-artifact@v4
+        with:
+          name: 票易合-macOS-${{ matrix.suffix }}-reports
+          path: |
+            dist/prune-report.json
+            dist/size-gate-report.json
+          if-no-files-found: warn
 
   # ==========================================================================
   # Windows 打包任务
@@ -156,7 +202,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pyinstaller
+          pip install pyinstaller pytest
+
+      # 步骤3b: 运行 OCR 字段解析与回退测试
+      - name: 运行 OCR 测试
+        run: |
+          cd tests
+          python -m pytest test_ocr_extraction.py -q
 
       # 步骤4: 修正 spec 文件中的硬编码路径（适配 CI 运行环境）
       - name: 修正 spec 文件路径
@@ -167,6 +219,34 @@ jobs:
       - name: PyInstaller 打包
         run: |
           pyinstaller invoice_tool_win.spec
+
+      # 步骤5b: 校验 OCR 模型已收集
+      - name: 校验 OCR 模型文件
+        shell: pwsh
+        run: |
+          $det = @(Get-ChildItem -Path 'dist\票易合' -Recurse -Filter 'ch_PP-OCRv3_det_infer.onnx' -ErrorAction SilentlyContinue)
+          $rec = @(Get-ChildItem -Path 'dist\票易合' -Recurse -Filter 'ch_PP-OCRv3_rec_infer.onnx' -ErrorAction SilentlyContinue)
+          Write-Host "det models: $($det.Count), rec models: $($rec.Count)"
+          if ($det.Count -lt 1 -or $rec.Count -lt 1) { Write-Error '打包产物缺少 OCR 模型文件'; exit 1 }
+
+      # 步骤5c: 打包产物冒烟识别（预览版失败仅告警，稳定版失败即阻断）
+      # 注意：无控制台（console=False）的 GUI 程序用 & 调用不会等待退出，$LASTEXITCODE 为空，
+      #       必须用 Start-Process -Wait -PassThru 获取真实退出码。
+      - name: OCR 冒烟识别
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath 'dist\票易合\票易合.exe' `
+            -ArgumentList '--ocr-smoke','tests\fixtures\ocr\vat_common.png' `
+            -NoNewWindow -Wait -PassThru
+          $code = $p.ExitCode
+          Write-Host "OCR smoke exit code: $code"
+          if ($code -ne 0) {
+            if ('${{ github.ref_name }}' -like '*-preview') {
+              Write-Warning 'OCR 冒烟识别失败（预览版继续发布，待定位 Windows 运行时差异）'
+            } else {
+              Write-Error 'OCR 冒烟验证失败'; exit 1
+            }
+          }
 
       # 步骤6: 读取版本号，创建 ZIP 压缩包
       - name: 创建 ZIP 安装包
@@ -246,6 +326,8 @@ jobs:
           EOF
           echo "=== 生成的版本清单 ==="
           cat release-artifacts/version.json
+          # 中英文双语 Release 说明随 Release 一起发布
+          cp RELEASE_NOTES.md release-artifacts/RELEASE_NOTES.md
 
       # 步骤6: 校验清单版本号与标签一致，避免发布出指向不存在版本的清单
       - name: 校验版本号与标签一致
@@ -271,12 +353,13 @@ jobs:
         with:
           # 从标签名提取版本号作为 Release 标题
           name: ${{ github.ref_name }}
-          # 自动生成 Release 说明（基于 commit 信息）
+          # 中英文双语变更说明（自动生成说明附加在其后）
+          body_path: release-artifacts/RELEASE_NOTES.md
           generate_release_notes: true
           # 上传所有安装包文件
           files: |
             release-artifacts/*
-          # 标记为最新版本（非预发布）
-          prerelease: false
+          # 预览标签（如 v0.3.0-preview）自动发布为预发布，不改变最新稳定版
+          prerelease: ${{ contains(github.ref_name, '-preview') }}
           # 当为 true 时，会覆盖同名的已有 Release
           fail_on_unmatched_files: true

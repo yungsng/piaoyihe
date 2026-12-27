@@ -470,13 +470,13 @@ QFrame#segmented {{
     border: 1px solid {t['surface_sunken']};
     border-radius: {RADIUS['control']}px;
 }}
-QLineEdit#plainInput, QFrame#cropRow {{
+QLineEdit#plainInput, QFrame#cropRow, QFrame#itineraryRow {{
     background-color: {t['surface']};
     border: 1px solid {t['border_strong']};
     border-radius: {RADIUS['control']}px;
 }}
 /* 参数卡内的一体化控件：设计稿实测高 28px（含 1px 边） */
-QFrame#cropRow {{
+QFrame#cropRow, QFrame#itineraryRow {{
     min-height: 26px;
     max-height: 26px;
 }}
@@ -823,10 +823,15 @@ QTextEdit {{
     font-family: {cn};
     font-size: {S['base']}px;
 }}
-QFrame#dialogHeader, QFrame#dialogFooter {{
+QFrame#dialogHeader {{
     background-color: {t['surface']};
     border: 1px solid {t['border']};
     border-radius: {RADIUS['card']}px;
+}}
+/* 页脚只是按钮容器：不画独立卡片，与内容区连成一片，避免出现第二道线框 */
+QFrame#dialogFooter {{
+    background: transparent;
+    border: none;
 }}
 /* 设计稿 02：对话框顶栏是白底 + 1px 底边（不是独立圆角卡片） */
 QFrame#dialogHeader {{
@@ -991,16 +996,43 @@ QMenu {{
     color: {t['text_primary']};
     border: 1px solid {t['border']};
     border-radius: {RADIUS['control']}px;
-    padding: 6px;
+    padding: 5px 4px;
+    font-family: {cn};
+    font-size: {S['body']}px;
 }}
-QMenu::item {{ padding: 7px 20px; border-radius: {RADIUS['chip']}px; }}
+QMenu::item {{
+    padding: 7px 14px 7px 12px;
+    border-radius: {RADIUS['chip']}px;
+    font-family: {cn};
+    font-size: {S['body']}px;
+}}
 QMenu::item:selected {{ background-color: {t['selected_bg']}; color: {t['selected_text']}; }}
-QMenu::separator {{ height: 1px; background-color: {t['border']}; margin: 6px 4px; }}
+QMenu::separator {{ height: 1px; background-color: {t['border']}; margin: 5px 8px; }}
 QMenu::item#dangerAction {{ color: {t['danger']}; }}
+/* 菜单条目（IconMenuAction）：图标 + 文字，三端一致显示 */
+QWidget#iconMenuRow, QWidget#dangerMenuRow {{ background: transparent; }}
+QWidget#iconMenuRow:hover, QWidget#dangerMenuRow:hover {{ background-color: {t['selected_bg']}; border-radius: {RADIUS['chip']}px; }}
+QLabel#iconMenuLabel {{
+    color: {t['text_primary']};
+    font-family: {cn};
+    font-size: {S['body']}px;
+    font-weight: {W['regular']};
+    background: transparent;
+    border: none;
+}}
 QLabel#dangerMenuLabel {{
     color: {t['danger']};
+    font-family: {cn};
     font-size: {S['body']}px;
-    font-weight: {W['semibold']};
+    font-weight: {W['regular']};
+    background: transparent;
+    border: none;
+}}
+/* 菜单里「还有下一级」的提示箭头，与图标行同一行高、只用次级灰 */
+QLabel#menuChevron {{
+    color: {t['text_secondary']};
+    font-family: {cn};
+    font-size: {S['body']}px;
     background: transparent;
     border: none;
 }}
